@@ -36,54 +36,54 @@ typedef struct {
   int has_nl;
 } Line;
 
-/* Split text (length units of UTF-16) after every '\n'. Returns the line
- * count, or -1 on allocation failure. */
+/* Split text (length units of UTF-16) after every '\n'. The line count is
+ * counted first, so the array is allocated once to its exact size — no
+ * growing array. Returns the line count, or -1 on allocation failure. */
 static int32_t tokenize(const uint16_t *text, int32_t units, Line **out) {
-  int32_t cap = 1024;
   int32_t n = 0;
-  Line *lines = (Line *)malloc((size_t)cap * sizeof(Line));
+  for (int32_t i = 0; i < units; i++) if (text[i] == (uint16_t)'\n') n++;
+  if (units > 0 && text[units - 1] != (uint16_t)'\n') n++;
+  Line *lines = (Line *)malloc((n > 0 ? (size_t)n : 1) * sizeof(Line));
   if (!lines) return -1;
+  int32_t m = 0;
   int32_t start = 0;
   for (int32_t i = 0; i < units; i++) {
     if (text[i] == (uint16_t)'\n') {
-      if (n == cap) {
-        cap *= 2;
-        Line *grown = (Line *)realloc(lines, (size_t)cap * sizeof(Line));
-        if (!grown) { free(lines); return -1; }
-        lines = grown;
-      }
-      lines[n].p = text + start;
-      lines[n].len = (i + 1) - start;
-      lines[n].has_nl = 1;
-      n++;
+      lines[m].p = text + start;
+      lines[m].len = (i + 1) - start;
+      lines[m].has_nl = 1;
+      m++;
       start = i + 1;
     }
   }
   if (start < units) {
-    if (n == cap) {
-      cap *= 2;
-      Line *grown = (Line *)realloc(lines, (size_t)cap * sizeof(Line));
-      if (!grown) { free(lines); return -1; }
-      lines = grown;
-    }
-    lines[n].p = text + start;
-    lines[n].len = units - start;
-    lines[n].has_nl = 0;
-    n++;
+    lines[m].p = text + start;
+    lines[m].len = units - start;
+    lines[m].has_nl = 0;
+    m++;
   }
   *out = lines;
-  return n;
+  return m;
 }
 
 /* ------------------------------------------------------------- interning */
 
-/* FNV-1a over a line's code units plus its length (the length keeps a line
- * ending in '\n' distinct from the same content without one). */
+/* A simple hash over a line's code units plus its length (the length keeps
+ * a line ending in '\n' distinct from the same content without one). It
+ * reads four code units (eight bytes) at a time, so a long line costs one
+ * step per eight bytes instead of one per code unit. */
 static uint64_t line_hash(const uint16_t *p, int32_t len) {
   uint64_t h = 1469598103934665603ULL;
   h ^= (uint64_t)(uint32_t)len;
   h *= 1099511628211ULL;
-  for (int32_t i = 0; i < len; i++) {
+  int32_t i = 0;
+  for (; i + 4 <= len; i += 4) {
+    uint64_t w;
+    memcpy(&w, p + i, 8);
+    h ^= w;
+    h *= 1099511628211ULL;
+  }
+  for (; i < len; i++) {
     h ^= (uint64_t)p[i];
     h *= 1099511628211ULL;
   }
@@ -350,18 +350,13 @@ static int cpu_have_avx2(void) {
  * scalar: a snake almost never takes a step). The trace it writes and the
  * path it finds are the scalar version's, exactly — only the max is
  * vectorised, and the value it computes is the same max, so the backtrack
- * (shared with edit_runs) recovers the same script. Falls back to the
- * scalar search when the CPU has no AVX2.
- *
- * When d_est > 0 the search is banded: at depth d only diagonals k with
- * |k - (n - m)| <= d_est - d are tried, because reaching the far corner
- * from k takes at least that many more edits. Returns -3 when the band
- * runs out (d_est was below the true distance); the caller then retries
- * unbanded. d_est = 0 means unbanded. */
+ * (shared with edit_runs) recovers the same script. No diagonal is pruned:
+ * every diagonal at every depth is tried, exactly as the reference does.
+ * Falls back to the scalar search when the CPU has no AVX2. */
 __attribute__((target("avx2")))
 static int edit_runs_avx2(const int32_t *a, int32_t a_off, int32_t n,
                           const int32_t *b, int32_t b_off, int32_t m,
-                          int32_t d_est, Runs *runs) {
+                          Runs *runs) {
   if (n == 0 && m == 0) return 0;
   Trace tr = {NULL, 0, 0};
   if (trace_reserve(&tr, 1) != 0) return -1;
@@ -376,9 +371,7 @@ static int edit_runs_avx2(const int32_t *a, int32_t a_off, int32_t n,
   if (x + 1 >= n && y + 1 >= m) return 0;
   int32_t depth = -1;
   int32_t k_final = 0;
-  const int32_t k_end = n - m;
-  const int32_t d_max = d_est > 0 ? d_est : n + m;
-  for (int32_t d = 1; d <= d_max; d++) {
+  for (int32_t d = 1; d <= n + m; d++) {
     if (d > TRACE_DEPTH_CAP) {
       free(tr.buf);
       return -2;
@@ -391,26 +384,6 @@ static int edit_runs_avx2(const int32_t *a, int32_t a_off, int32_t n,
     size_t cur_off = row_off(d);
     int32_t *prev = tr.buf + prev_off;
     int32_t *cur = tr.buf + cur_off;
-    /* The band's j range this row: k = -d + 2j, |k - k_end| <= d_est - d. */
-    int32_t j_lo = 0, j_hi = d;
-    if (d_est > 0) {
-      int32_t rem = d_est - d;
-      int32_t klo = k_end - rem;
-      int32_t khi = k_end + rem;
-      /* j >= ceil((klo + d) / 2), j <= floor((khi + d) / 2). */
-      int32_t s_lo = klo + d;
-      int32_t s_hi = khi + d;
-      int32_t lo = s_lo >= 0 ? (s_lo + 1) / 2 : -((-s_lo) / 2);
-      int32_t hi = s_hi >= 0 ? s_hi / 2 : -((-s_hi + 1) / 2);
-      if (lo < 0) lo = 0;
-      if (hi > d) hi = d;
-      j_lo = lo;
-      j_hi = hi;
-      if (j_lo > j_hi) {
-        free(tr.buf);
-        return -3;
-      }
-    }
     /* The vector constants are built fresh each row (a few instructions per
      * row, not per diagonal) so no 32-byte vector ever lives in a named
      * local across the loop: that keeps the compiler from spilling one to
@@ -424,7 +397,7 @@ static int edit_runs_avx2(const int32_t *a, int32_t a_off, int32_t n,
     const __m256i vkstep = _mm256_set_epi32(14, 12, 10, 8, 6, 4, 2, 0);
     int done = 0;
     /* Diagonal j = 0: only the insertion candidate exists. */
-    if (j_lo == 0) {
+    {
       int32_t ad = 0 < d ? prev[0] : 0;
       int can_add = ad != 0 && ad - 2 - (-d) < m;
       if (can_add) {
@@ -443,8 +416,8 @@ static int edit_runs_avx2(const int32_t *a, int32_t a_off, int32_t n,
         }
       }
     }
-    int32_t j0 = j_lo < 1 ? 1 : j_lo;
-    for (; !done && j0 + 7 <= j_hi && j0 <= d - 8; j0 += 8) {
+    int32_t j0;
+    for (j0 = 1; !done && j0 <= d - 8; j0 += 8) {
       int32_t k0 = -d + 2 * j0;
       __m256i rm = _mm256_loadu_si256((const __m256i *)(prev + j0 - 1));
       __m256i ad = _mm256_loadu_si256((const __m256i *)(prev + j0));
@@ -484,7 +457,7 @@ static int edit_runs_avx2(const int32_t *a, int32_t a_off, int32_t n,
         }
       }
     }
-    for (int32_t j = done ? j_hi + 1 : j0; j <= j_hi && !done; j++) {
+    for (int32_t j = done ? d + 1 : j0; j <= d && !done; j++) {
       int32_t k = -d + 2 * j;
       int32_t rm = j - 1 >= 0 ? prev[j - 1] : 0;
       int32_t ad = j < d ? prev[j] : 0;
@@ -512,10 +485,7 @@ static int edit_runs_avx2(const int32_t *a, int32_t a_off, int32_t n,
   }
   if (depth == -1) {
     free(tr.buf);
-    /* Banded and the band ran out: the estimate was below the true
-     * distance, so the caller retries unbanded. Unbanded, this cannot
-     * happen (the search always reaches both ends by n + m). */
-    return d_est > 0 ? -3 : -1;
+    return -1;
   }
   /* Backtrack: the same rule on the same stored rows as edit_runs. */
   int32_t k = k_final;
@@ -643,8 +613,13 @@ static uint16_t *diff_patch(const uint16_t *old_text, int32_t old_units,
     free(b);
     return NULL;
   }
+  /* The intern table is sized once from the input: at most n + m distinct
+   * lines, so a power of two at least twice that, and it never rehashes. */
+  size_t want_cap = 1024;
+  while (want_cap < (size_t)(n > 0 ? n : 1) + (size_t)(m > 0 ? m : 1)) want_cap *= 2;
+  want_cap *= 2;
   Intern t;
-  if (intern_init(&t, 65536) != 0) {
+  if (intern_init(&t, want_cap) != 0) {
     free(a);
     free(b);
     return NULL;
@@ -705,40 +680,8 @@ static uint16_t *diff_patch(const uint16_t *old_text, int32_t old_units,
     int use_avx2 = cpu_have_avx2() && getenv("MAKEFUN_DIFF_FORCE_SCALAR") == NULL;
     int32_t mid_n = n - prefix - suffix;
     int32_t mid_m = m - prefix - suffix;
-    /* A lower bound on the middle distance, from the line multisets: each
-     * edit moves one line's count by one, so the summed absolute count
-     * difference cannot exceed the distance. */
-    int32_t d_est = 0;
-    if (use_avx2 && mid_n > 0 && mid_m > 0) {
-      int32_t n_ids = t.next_id;
-      int32_t *co = (int32_t *)calloc((size_t)n_ids, sizeof(int32_t));
-      int32_t *cn = (int32_t *)calloc((size_t)n_ids, sizeof(int32_t));
-      if (co && cn) {
-        for (int32_t i = 0; i < mid_n; i++) co[a_ids[prefix + i]]++;
-        for (int32_t i = 0; i < mid_m; i++) cn[b_ids[prefix + i]]++;
-        int64_t lb = 0;
-        for (int32_t i = 0; i < n_ids; i++) {
-          int32_t dd = co[i] - cn[i];
-          lb += dd < 0 ? -(int64_t)dd : (int64_t)dd;
-        }
-        /* The distance runs about 1.7x this bound on the practice cases;
-         * twice the bound plus slack is a safe band, and a miss only costs
-         * a retry, never a wrong answer. */
-        int64_t est = lb * 2 + 256;
-        d_est = est > INT32_MAX ? INT32_MAX : (int32_t)est;
-      }
-      free(co);
-      free(cn);
-    }
     if (use_avx2) {
-      erc = edit_runs_avx2(a_ids, prefix, mid_n, b_ids, prefix, mid_m,
-                           d_est, &mid);
-      if (erc == -3) {
-        /* The band ran out: the estimate was below the true distance.
-         * Retry unbanded (same AVX2 search, no band). */
-        erc = edit_runs_avx2(a_ids, prefix, mid_n, b_ids, prefix, mid_m,
-                             0, &mid);
-      }
+      erc = edit_runs_avx2(a_ids, prefix, mid_n, b_ids, prefix, mid_m, &mid);
     } else {
       erc = edit_runs(a_ids, prefix, mid_n, b_ids, prefix, mid_m, &mid);
     }
@@ -859,7 +802,25 @@ static uint16_t *diff_patch(const uint16_t *old_text, int32_t old_units,
     hunks[hunks_len].last = i;
     hunks_len++;
   }
+  /* The output in one buffer, sized once from the input: every line shows
+   * at most once (as context, delete or insert), so the content is at most
+   * the two texts together, plus one op character and one newline per
+   * output line, plus a little for the header and the "%" lines. */
+  size_t out_cap = (size_t)old_units + (size_t)new_units +
+                   ((size_t)(n > 0 ? n : 0) + (size_t)(m > 0 ? m : 0)) * 2 + 1024;
   Out out = {NULL, 0, 0};
+  out.p = (uint16_t *)malloc(out_cap * sizeof(uint16_t));
+  if (!out.p) {
+    free(hunks);
+    free(changes);
+    free(a_ids);
+    free(b_ids);
+    intern_free(&t);
+    free(a);
+    free(b);
+    return NULL;
+  }
+  out.cap = out_cap;
   int ok = out_ascii(&out, "makefun-diff/1 old=") == 0 &&
            out_int(&out, n) == 0 && out_ascii(&out, " new=") == 0 &&
            out_int(&out, m) == 0 && out_ascii(&out, " hunks=") == 0 &&
